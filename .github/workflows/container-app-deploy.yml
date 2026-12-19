@@ -1,0 +1,158 @@
+# Reusable: build an image, push it to ACR, roll it out to an Azure Container
+# App, verify it, and roll back to the previous image if verification fails.
+# The Container App itself is owned by the infrastructure repo; services
+# only own their image.
+#
+# Caller example (service repo):
+#   jobs:
+#     deploy:
+#       uses: <owner>/reusable-workflows/.github/workflows/container-app-deploy.yml@v1
+#       with:
+#         image-name: transfer-service
+#         acr-name: ${{ vars.ACR_NAME }}
+#         resource-group: ${{ vars.RESOURCE_GROUP }}
+#         container-app: ${{ vars.CONTAINER_APP }}
+#         smoke-method: POST
+#         smoke-path: /transfer
+#       secrets: inherit
+name: container app deploy (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      image-name:
+        type: string
+        required: true
+      acr-name:
+        type: string
+        required: true
+      resource-group:
+        type: string
+        required: true
+      container-app:
+        type: string
+        required: true
+      build-context:
+        type: string
+        default: "."
+      environment:
+        type: string
+        default: production
+      health-path:
+        type: string
+        default: /health
+      smoke-method:
+        description: "HTTP method for the smoke test (leave smoke-path empty to skip)"
+        type: string
+        default: GET
+      smoke-path:
+        type: string
+        default: ""
+      smoke-attempts:
+        type: number
+        default: 10
+      smoke-min-success:
+        type: number
+        default: 9
+    secrets:
+      AZURE_CLIENT_ID:
+        required: true
+      AZURE_TENANT_ID:
+        required: true
+      AZURE_SUBSCRIPTION_ID:
+        required: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}   # required reviewer = manual approval
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      ACR: ${{ inputs.acr-name }}
+      RG: ${{ inputs.resource-group }}
+      APP: ${{ inputs.container-app }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Build and push image
+        id: image
+        env:
+          NAME: ${{ inputs.image-name }}
+          CONTEXT: ${{ inputs.build-context }}
+        run: |
+          IMAGE="${ACR}.azurecr.io/${NAME}:${GITHUB_SHA}"
+          az acr login --name "$ACR"   # Entra ID token via OIDC, no admin user
+          docker build -t "$IMAGE" "$CONTEXT"
+          docker push "$IMAGE"
+          echo "name=$IMAGE" >> "$GITHUB_OUTPUT"
+
+      - name: Record the current image (for rollback)
+        id: previous
+        run: |
+          PREV=$(az containerapp show -n "$APP" -g "$RG" --query "properties.template.containers[0].image" -o tsv)
+          echo "Current image: $PREV"
+          echo "image=$PREV" >> "$GITHUB_OUTPUT"
+
+      - name: Roll out new revision
+        id: rollout
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+        run: |
+          az containerapp update -n "$APP" -g "$RG" --image "$IMAGE" -o none
+          echo "rolled_out=true" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for the new revision to be healthy
+        run: |
+          REV=$(az containerapp show -n "$APP" -g "$RG" --query properties.latestRevisionName -o tsv)
+          echo "New revision: $REV"
+          for i in $(seq 1 30); do
+            read -r prov health < <(az containerapp revision show -n "$APP" -g "$RG" --revision "$REV" \
+              --query "[properties.provisioningState, properties.healthState]" -o tsv | tr '\n' ' ')
+            echo "[$i] provisioning=$prov health=$health"
+            if [ "$prov" = "Failed" ]; then echo "::error::Revision failed to provision"; exit 1; fi
+            if [ "$prov" = "Provisioned" ] && [ "$health" = "Healthy" ]; then exit 0; fi
+            sleep 10
+          done
+          echo "::error::Revision did not become healthy in 5 minutes"
+          exit 1
+
+      - name: Verify (health check + smoke test)
+        env:
+          HEALTH_PATH: ${{ inputs.health-path }}
+          SMOKE_METHOD: ${{ inputs.smoke-method }}
+          SMOKE_PATH: ${{ inputs.smoke-path }}
+          ATTEMPTS: ${{ inputs.smoke-attempts }}
+          MIN_OK: ${{ inputs.smoke-min-success }}
+        run: |
+          FQDN=$(az containerapp show -n "$APP" -g "$RG" --query properties.configuration.ingress.fqdn -o tsv)
+          code=000
+          for _ in $(seq 1 10); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 "https://${FQDN}${HEALTH_PATH}")
+            [ "$code" = "200" ] && break
+            echo "health returned $code, retrying..."; sleep 6
+          done
+          [ "$code" = "200" ] || { echo "::error::${HEALTH_PATH} never returned 200"; exit 1; }
+          if [ -n "$SMOKE_PATH" ]; then
+            ok=0
+            for _ in $(seq 1 "$ATTEMPTS"); do
+              c=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 -X "$SMOKE_METHOD" "https://${FQDN}${SMOKE_PATH}")
+              case "$c" in 2*) ok=$((ok+1));; esac
+            done
+            echo "Smoke test: $ok/$ATTEMPTS succeeded (need $MIN_OK)"
+            [ "$ok" -ge "$MIN_OK" ] || { echo "::error::Smoke test failed"; exit 1; }
+          fi
+
+      - name: Roll back on failure
+        if: failure() && steps.rollout.outputs.rolled_out == 'true'
+        env:
+          PREV: ${{ steps.previous.outputs.image }}
+        run: |
+          echo "::error::Release failed - rolling back to $PREV"
+          az containerapp update -n "$APP" -g "$RG" --image "$PREV" -o none

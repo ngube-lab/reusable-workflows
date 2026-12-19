@@ -1,0 +1,42 @@
+# Reusable: CI for a Terraform modules repo. Runs fmt, then init + validate
+# in every module folder (any folder with .tf files at the top level).
+#
+# Caller example (modules repo):
+#   jobs:
+#     ci:
+#       uses: <owner>/reusable-workflows/.github/workflows/terraform-module-ci.yml@v1
+name: terraform module ci (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      terraform-version:
+        type: string
+        default: "1.9.8"
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ inputs.terraform-version }}
+          terraform_wrapper: false
+      - name: terraform fmt
+        run: terraform fmt -check -recursive
+      - name: Validate each module
+        run: |
+          status=0
+          for dir in $(find . -name '*.tf' -not -path '*/.terraform/*' -exec dirname {} \; | sort -u); do
+            echo "::group::$dir"
+            if (cd "$dir" && terraform init -backend=false -input=false >/dev/null && terraform validate); then
+              echo "ok: $dir"
+            else
+              echo "::error::validation failed in $dir"; status=1
+            fi
+            echo "::endgroup::"
+          done
+          exit $status

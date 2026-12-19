@@ -1,0 +1,144 @@
+# Reusable: Terraform plan on PR (posted as a comment), then apply the SAME
+# saved plan on the default branch after approval on a GitHub environment.
+#
+# Caller example (infrastructure repo):
+#   jobs:
+#     terraform:
+#       uses: <owner>/reusable-workflows/.github/workflows/terraform.yml@v1
+#       with:
+#         var-file: env/prod.tfvars
+#         environment: production
+#       secrets: inherit
+name: terraform (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        type: string
+        default: "."
+      var-file:
+        description: "tfvars file, relative to working-directory (optional)"
+        type: string
+        default: ""
+      environment:
+        description: "GitHub environment that guards the apply (add required reviewers to it)"
+        type: string
+        default: production
+      terraform-version:
+        type: string
+        default: "1.9.8"
+    secrets:
+      AZURE_CLIENT_ID:
+        required: true
+      AZURE_TENANT_ID:
+        required: true
+      AZURE_SUBSCRIPTION_ID:
+        required: true
+      MODULES_TOKEN:
+        description: "Read-only token for a private modules repo (not needed if the modules repo is public)"
+        required: false
+
+env:
+  ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  ARM_USE_OIDC: "true"   # provider and backend authenticate with GitHub's OIDC token
+  TF_IN_AUTOMATION: "true"
+  VAR_FILE_ARG: ${{ inputs.var-file != '' && format('-var-file={0}', inputs.var-file) || '' }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: write
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ inputs.terraform-version }}
+          terraform_wrapper: false
+
+      - name: Allow git access to the private modules repo
+        env:
+          MODULES_TOKEN: ${{ secrets.MODULES_TOKEN }}
+        if: env.MODULES_TOKEN != ''
+        run: git config --global url."https://x-access-token:${MODULES_TOKEN}@github.com/".insteadOf "https://github.com/"
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive
+
+      - name: terraform init
+        run: terraform init -input=false
+
+      - name: terraform validate
+        run: terraform validate
+
+      - name: terraform plan
+        run: |
+          # shellcheck disable=SC2086 # VAR_FILE_ARG is empty or a single argument
+          terraform plan -input=false -lock-timeout=5m $VAR_FILE_ARG -out=tfplan
+          terraform show -no-color tfplan > plan.txt
+
+      - name: Comment plan on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        env:
+          PLAN_PATH: ${{ inputs.working-directory }}/plan.txt
+        with:
+          script: |
+            const fs = require('fs');
+            let plan = fs.readFileSync(process.env.PLAN_PATH, 'utf8');
+            if (plan.length > 60000) plan = plan.slice(0, 60000) + '\n... (truncated)';
+            await github.rest.issues.createComment({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: `### Terraform plan\n\`\`\`hcl\n${plan}\n\`\`\``
+            });
+
+      - name: Upload plan
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan
+          path: |
+            ${{ inputs.working-directory }}/tfplan
+            ${{ inputs.working-directory }}/.terraform.lock.hcl
+          retention-days: 3
+
+  apply:
+    needs: plan
+    if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    permissions:
+      id-token: write
+      contents: read
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ inputs.terraform-version }}
+          terraform_wrapper: false
+      - name: Allow git access to the private modules repo
+        env:
+          MODULES_TOKEN: ${{ secrets.MODULES_TOKEN }}
+        if: env.MODULES_TOKEN != ''
+        run: git config --global url."https://x-access-token:${MODULES_TOKEN}@github.com/".insteadOf "https://github.com/"
+      - uses: actions/download-artifact@v4
+        with:
+          name: tfplan
+          path: ${{ inputs.working-directory }}
+      - name: terraform init
+        run: terraform init -input=false
+      # Fails safely ("saved plan is stale") if state changed since the plan.
+      - name: terraform apply (saved plan)
+        run: terraform apply -input=false -lock-timeout=5m tfplan

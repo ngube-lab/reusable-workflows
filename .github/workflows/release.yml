@@ -1,0 +1,22 @@
+name: release
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    # Same repo: call the local copy, so the very first release works
+    # before any v1 tag exists.
+    uses: ./.github/workflows/release-from-manifest.yml
+    with:
+      move-major-tag: true   # callers use @v1, so v1 must follow the latest v1.x.y

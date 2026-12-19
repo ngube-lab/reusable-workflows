@@ -1,0 +1,111 @@
+# Reusable: release from a version manifest.
+# The repo keeps its version in manifest.json, e.g. {"version": "1.2.0"}.
+#   - On a PR: checks the version is valid semver, and that a changed
+#     version isn't already released (forgot to bump, or reused a number).
+#   - On the default branch: if v<version> doesn't exist yet, creates the
+#     tag and a GitHub Release with generated notes. Optionally moves the
+#     major tag (v1 -> latest v1.x.y) so callers on @v1 get the update.
+#
+# Caller example:
+#   permissions:
+#     contents: write
+#   jobs:
+#     release:
+#       uses: <owner>/reusable-workflows/.github/workflows/release-from-manifest.yml@v1
+#       with:
+#         move-major-tag: true
+name: release from manifest (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      manifest-path:
+        type: string
+        default: manifest.json
+      tag-prefix:
+        type: string
+        default: v
+      move-major-tag:
+        description: "Also move v<major> to this release (for repos consumed as @v1)"
+        type: boolean
+        default: false
+    outputs:
+      released:
+        description: "true if a new release was created"
+        value: ${{ jobs.release.outputs.released }}
+      tag:
+        value: ${{ jobs.release.outputs.tag }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      released: ${{ steps.publish.outputs.released }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # need all tags and history
+
+      - name: Read and validate version
+        id: version
+        env:
+          MANIFEST: ${{ inputs.manifest-path }}
+          PREFIX: ${{ inputs.tag-prefix }}
+        run: |
+          VERSION=$(jq -r '.version // empty' "$MANIFEST")
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error file=$MANIFEST::version must be MAJOR.MINOR.PATCH, got '$VERSION'"; exit 1
+          fi
+          TAG="${PREFIX}${VERSION}"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then EXISTS=true; else EXISTS=false; fi
+          echo "Version $VERSION -> tag $TAG (exists: $EXISTS)"
+          {
+            echo "version=$VERSION"; echo "tag=$TAG"; echo "exists=$EXISTS"
+            echo "major=${PREFIX}${VERSION%%.*}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: PR check
+        if: github.event_name == 'pull_request'
+        env:
+          MANIFEST: ${{ inputs.manifest-path }}
+          BASE: ${{ github.base_ref }}
+          TAG: ${{ steps.version.outputs.tag }}
+          EXISTS: ${{ steps.version.outputs.exists }}
+        run: |
+          if grep -qx "$MANIFEST" < <(git diff --name-only "origin/${BASE}...HEAD"); then
+            if [ "$EXISTS" = "true" ]; then
+              echo "::error file=$MANIFEST::$TAG is already released. Bump the version."; exit 1
+            fi
+            echo "::notice::Merging this PR will release $TAG"
+          else
+            echo "::notice::Version not changed - merging this PR will not create a release"
+          fi
+
+      - name: Tag and publish release
+        id: publish
+        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          EXISTS: ${{ steps.version.outputs.exists }}
+          MAJOR: ${{ steps.version.outputs.major }}
+          MOVE_MAJOR: ${{ inputs.move-major-tag }}
+        run: |
+          if [ "$EXISTS" = "true" ]; then
+            echo "$TAG already exists - nothing to release"
+            echo "released=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Release $TAG"
+          git push origin "$TAG"
+          gh release create "$TAG" --title "$TAG" --generate-notes --verify-tag
+          if [ "$MOVE_MAJOR" = "true" ]; then
+            git tag -fa "$MAJOR" -m "Latest ${MAJOR}.x: $TAG"
+            git push -f origin "$MAJOR"
+            echo "Moved $MAJOR to $TAG"
+          fi
+          echo "released=true" >> "$GITHUB_OUTPUT"
